@@ -29,7 +29,7 @@ class RiscTest extends AnyFlatSpec with ChiselSim {
 
       assert(
         c.io.exit.peek().litToBoolean,
-        s"${hexFile.getName}: CPU did not reach the exit address within $maxCycles cycles (executed $cycles cycles)"
+        s"${hexFile.getName}: CPU did not complete WB at the exit address within $maxCycles cycles (executed $cycles cycles)"
       )
       c.io.gp.expect(1.U)
     }

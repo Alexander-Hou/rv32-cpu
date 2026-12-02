@@ -1,8 +1,8 @@
 # rv32-cpu
 
-使用 Chisel 实现的 32 位 RISC-V 单周期 CPU，面向处理器结构学习与仿真验证。当前实现 31 条基础整数指令、六条 CSR 访问指令，以及简化的 ECALL 处理路径。
+使用 Chisel 实现的 32 位 RISC-V 五级流水线 CPU，面向处理器结构学习与仿真验证。当前实现 31 条基础整数指令、六条 CSR 访问指令，以及简化的 ECALL 处理路径。
 
-项目已经具备模块测试、整机小程序测试，以及官方 riscv-tests 程序的镜像转换和批量回归流程。当前功能范围内的 10 项模块/顶层测试和选定的 32 项官方测试已有通过记录；这不代表完整 RV32I 或特权规范符合性。综合、时序分析与 FPGA 上板尚未验证。
+项目已经具备模块测试、整机小程序测试，以及官方 riscv-tests 程序的镜像转换和批量回归流程。定向测试覆盖流水线、前递、暂停、预测纠正与 CSR/ECALL，官方回归选择 32 项整数程序；这不代表完整 RV32I 或特权规范符合性。综合、时序分析与 FPGA 上板尚未验证。
 
 ## 快速开始
 
@@ -12,16 +12,16 @@
 
 ```bash
 sbt compile
-sbt "testOnly memoryspec.MemorySpec corespec.CoreSpec topspec.TopSpec"
+sbt "testOnly memoryspec.MemorySpec corespec.CoreSpec topspec.TopSpec pipelinecontrolspec.PipelineControlSpec"
 ```
 
-这三个套件使用 `src/test/resources/` 中的小型镜像，无需转换 prebuilt 中的官方测试程序。
+这些套件使用内嵌指令程序和 `src/test/resources/` 中的小型镜像，无需转换 prebuilt 中的官方测试程序。
 
 ### 2. 官方测试
 
 项目已在 [`src/prebuilt/share/riscv-tests/isa/`](src/prebuilt/share/riscv-tests/isa/) 提供预编译的官方测试 ELF，可直接转换并运行，无需自行下载源码或重新编译测试程序。镜像转换仍使用 RISC-V GCC 工具链附带的 GNU binutils。`tohex.sh` 从中选择当前支持的 32 项测试；`.dump` 是反汇编文本，不作为转换输入。
 
-这些 ELF 从地址 0 链接，配合当前 Core 的启动地址和 `PC==0x44` 退出约定。运行前仍需安装环境与依赖中列出的仿真工具和镜像转换工具。
+这些 ELF 从地址 0 链接，配合当前 Core 的启动地址和 `0x44` 指令完成 WB 的退出约定。运行前仍需安装环境与依赖中列出的仿真工具和镜像转换工具。
 
 ```bash
 # 转换全部 32 个选定程序：ELF → BIN → 每行一个字节的 HEX
@@ -74,18 +74,22 @@ rv32-cpu/
 │   ├── tohex.sh                     # 官方 ELF 转 BIN / HEX
 │   ├── riscv-tests.sh               # 批量测试、日志与结果汇总
 │   └── README.md
-├── docs/images/                     # 顶层结构和数据通路图
+├── docs/images/                     # 保留的历史单周期结构图
 ├── src/
 │   ├── main/scala/
 │   │   ├── common/
 │   │   │   ├── Consts.scala         # 位宽与控制信号编码
 │   │   │   └── Instructions.scala   # 指令 BitPat 编码
 │   │   └── rv32cpu/
-│   │       ├── Core.scala           # 单周期核心
+│   │       ├── Core.scala           # 流水寄存器与模块连线
+│   │       ├── PipelineRegs.scala   # 阶段数据包与公共接口
+│   │       ├── ForwardingUnit.scala # EX 源寄存器前递选择
+│   │       ├── HazardUnit.scala     # 暂停、冲刷与重定向仲裁
+│   │       ├── stages/             # IF / ID / EX / MEM / WB
 │   │       ├── Memory.scala         # 存储接口与共享存储器
 │   │       └── Top.scala            # 核心与存储器的连接
 │   ├── test/
-│   │   ├── scala/                   # MemorySpec / CoreSpec / TopSpec / RiscvTests
+│   │   ├── scala/                   # 模块、流水线控制、顶层及官方测试
 │   │   └── resources/               # 模块及顶层测试使用的 HEX
 │   ├── riscv/                       # 生成的 BIN / HEX，不纳入版本控制
 │   └── prebuilt/                    # 随项目保留的预编译测试资源
@@ -97,31 +101,56 @@ rv32-cpu/
 
 ## 硬件结构
 
-![CPU 顶层结构](docs/images/cpu-architecture.svg)
+[Top](src/main/scala/rv32cpu/Top.scala) 实例化 Core 和 Memory。取指与数据接口相互独立，但访问同一块 16 KiB 存储器；两个读端口为组合读，没有缓存、等待状态或 ready/valid 握手。
 
-[Top](src/main/scala/rv32cpu/Top.scala) 实例化一个 Core 和一个 Memory。取指接口与数据接口相互独立，但访问同一块 16 KiB 存储器。当前没有缓存、总线仲裁、等待状态或 ready/valid 握手。
+```mermaid
+flowchart LR
+    IF[IF：取指与静态预测] --> IFID[IF/ID]
+    IFID --> ID[ID：译码与寄存器堆]
+    ID --> IDEX[ID/EX]
+    IDEX --> EX[EX：前递、执行与预测校验]
+    EX --> EXMEM[EX/MEM]
+    EXMEM --> MEM[MEM：访存与 CSR]
+    MEM --> MEMWB[MEM/WB]
+    MEMWB --> WB[WB：写回选择]
+    WB -. 写回及读旁路 .-> ID
+    FU[ForwardingUnit] -. 源寄存器选择 .-> EX
+    EX -. 预测纠正 .-> HU[HazardUnit]
+    MEM -. ECALL .-> HU
+    HU -. 重定向与暂停 .-> IF
+```
 
-| 模块 | 职责 |
+### 阶段与状态归属
+
+| 模块 | 职责 / 状态 |
 | --- | --- |
-| Core | PC、通用寄存器堆、译码、立即数生成、ALU、分支、CSR 与写回 |
-| Memory | 按字节寻址的小端存储，组合读、时钟沿写，支持 HEX 初始化 |
-| Top | 连接两组存储接口，传递初始化文件和调试参数，导出观察信号 |
+| Core | 四组流水寄存器、模块连线、调试及退出观察 |
+| IFStage | PC 寄存器、取指、条件分支和 JAL 的静态预测 |
+| IDStage | 译码、立即数、通用寄存器堆、WB→ID 读旁路 |
+| EXStage | 前递数据选择、ALU、分支比较、实际下一 PC 计算 |
+| MEMStage | 数据存储接口、CSR 存储和读改写、ECALL 重定向 |
+| WBStage | 从 ALU、内存、PC+4、CSR 原值中选择写回数据 |
+| ForwardingUnit | 为 rs1/rs2 独立生成 REG、MEM、WB 选择信号 |
+| HazardUnit | 检测晚到结果相关，生成暂停、冲刷和最终重定向 |
 
-### 单周期数据通路
+所有阶段包携带 `valid/pc/inst`；`valid=false` 表示 Bubble，只有有效指令允许产生写入或重定向。Stage 本身不额外寄存输入输出；四个边界寄存器统一在 Core 更新。
 
-![Core 数据通路](docs/images/core-datapath.svg)
-
-Core 按 IF、ID、EX、MEM、WB 分段组织代码，段间没有流水级寄存器。一条指令的组合逻辑在一个周期内完成，PC、寄存器写回以及存储器写入在时钟边沿更新。
-
-| 阶段 | 当前工作 |
+| 数据包 | 主要数据 |
 | --- | --- |
-| IF | PC 驱动取指地址；默认下一 PC 为 PC+4，分支、跳转和 ECALL 可改变它 |
-| ID | 提取 rs1、rs2、rd，读取寄存器，生成立即数，通过 ListLookup 产生控制信号 |
-| EX | 算术、逻辑、移位、比较、地址计算，以及分支条件判断 |
-| MEM | 连接数据访存接口，执行简化的 CSR 读改写 |
-| WB | 从 ALU 结果、内存读数据、PC+4、CSR 原值中选择写回值 |
+| IFIDBundle | 当前指令、PC、predictedNextPc |
+| IDEXBundle | 源寄存器编号和值、实际使用标志、立即数、预测、执行/访存/写回/CSR 控制 |
+| EXMEMBundle | ALU 结果、前递后的 storeData、PC+4、目的寄存器及后级控制 |
+| MEMWBBundle | 四种写回候选数据、目的寄存器和写回控制 |
 
-PC 复位为 `START_ADDR=0`。通用寄存器堆为 `Mem(32, UInt(32.W))`，源操作数读取 x0 时强制返回零，其他寄存器需要程序在使用前初始化。JAL/JALR 将旧 PC+4 写入 rd；JALR 将目标地址最低位清零。
+PC 复位为 `START_ADDR=0`。通用寄存器堆保留 `Mem(32, UInt(32.W))`：x0 读为零且禁止写入，其他寄存器由软件初始化。同周期 WB 写入与 ID 读取同一寄存器时显式旁路写回值。
+
+### 前递、暂停与预测
+
+EX 源数据优先级为 EX/MEM → WB → ID/EX 保存值。EX/MEM 只前递 ALU 结果和跳转链接地址；LW 和 CSR 返回值需等到 WB。紧邻消费者在 ID 暂停一拍：保持 PC 和 IF/ID，向 ID/EX 注入 Bubble，允许更老指令继续前进。SW 写数据、分支比较和 JALR 基地址都参与前递及相关检测。
+
+IF 对六种条件分支总是预测跳转，对 JAL 直接计算目标；JALR 先顺序取指。预测地址通过 `predictedNextPc` 传到 EX，与实际下一 PC 比较，只有地址不同才重定向并清空 IF/ID、ID/EX。预测正确时不冲刷。JAL/JALR 写回的是自身 PC+4，JALR 目标最低位清零。
+
+MEM 的 ECALL 比 EX 更老，优先级高于 EX 纠正及数据暂停；它同时清空 IF/ID、ID/EX、EX/MEM。复位优先于所有流水线控制。CSR 地址相关由 MEM 顺序读改写保证；CSR 返回 rd 的相关与 load-use 一样暂停一拍。
 
 ### 存储器与镜像
 
@@ -147,11 +176,11 @@ HEX 的每一行对应一个字节。例如指令 `0x00500193` 按顺序保存�
 
 CSR 使用 `Mem(4096, UInt(32.W))` 保存。六条 CSR 指令支持写入、按位设置或清除，写回 rd 的是修改前的 CSR 值。读取 `mhartid`（0xF14）固定返回 0。
 
-ECALL 将 `mcause`（0x342）设为 11，并跳转到 `mtvec`（0x305）保存的地址。当前没有完整的 CSR 权限和只读检查、写入抑制规则、CSR 复位状态、`mepc` 保存、`mstatus` 更新或 MRET 返回；`mtvec` 的模式位也未解释。因此这里是简化的系统指令支持。
+ECALL 在 MEM 将 `mcause`（0x342）设为 11，并跳转到 `mtvec`（0x305）保存的地址。当前没有完整的 CSR 权限和只读检查、写入抑制规则、CSR 复位状态、`mepc` 保存、`mstatus` 更新或 MRET 返回；`mtvec` 的模式位也未解释。因此这里是简化的系统指令支持。
 
 ## 指令范围
 
-以下以 Core 实际译码表为准。
+以下以 IDStage 实际译码表为准。
 
 | 类别 | 已接入指令 |
 | --- | --- |
@@ -175,13 +204,14 @@ ECALL 将 `mcause`（0x342）设为 11，并跳转到 `mtvec`（0x305）保存�
 | 套件 | 数量 | 主要检查 |
 | --- | --- | --- |
 | `memoryspec.MemorySpec` | 4 | HEX 初始化、小端序与无时钟读、同步字写入、写禁止与地址隔离 |
-| `corespec.CoreSpec` | 4 | PC 复位与顺序更新、x0 与寄存器写回、BEQ、JALR |
+| `corespec.CoreSpec` | 10 | 前递、load/CSR 暂停、预测纠正、ECALL、退出时序与无副作用冲刷 |
 | `topspec.TopSpec` | 2 | 真实取指的小程序、成功/失败/超时判定 |
+| `pipelinecontrolspec.PipelineControlSpec` | 2 | 前递选择、源使用标志、暂停与重定向优先级 |
 | `riscvtests.RiscTest` | 每次 1 个程序 | 在周期上限内到达退出位置，且 gp 为 1 |
 
-CoreSpec 直接向 `io.imem.inst` 注入指令；TopSpec 和 RiscTest 实例化真实 Memory 并加载程序。小型镜像内容见 [测试资源说明](src/test/resources/README.md)。TopSpec 中的失败与超时程序用来验证判定机制必须抛出失败异常，因此该测试本身应当通过。
+CoreSpec 按 `io.imem.addr` 响应取指并模拟数据端口，检查流水线结果和取指轨迹；TopSpec 和 RiscTest 实例化真实 Memory 并加载程序。小型镜像内容见 [测试资源说明](src/test/resources/README.md)。TopSpec 中的失败与超时程序用来验证判定机制必须抛出失败异常，因此该测试本身应当通过。
 
-Top 的 `gp` 是 x3 当前值；`exit` 表示 PC 是否等于 `0x44`，不会自动停住 CPU。官方测试必须同时满足 `exit=true` 与 `gp=1` 才算成功。该约定依赖当前官方测试的链接布局，更换测试环境时需要重新核对。
+Top 的 `gp` 是 x3 当前值；`exit` 在地址 `0x44` 的有效指令完成 WB 的时钟沿后拉高一拍，不锁存也不会自动停住 CPU。错误路径取到 `0x44` 不会触发退出。官方测试必须同时满足 `exit=true` 与 `gp=1` 才算成功。该约定依赖当前官方测试的链接布局，更换测试环境时需要重新核对。
 
 直接运行一项官方测试：
 
@@ -206,7 +236,7 @@ RISCV_DEBUG=true ./scripts/riscv-tests.sh add
 - 尚未实现 LB/LBU/LH/LHU/SB/SH、FENCE、EBREAK、乘除法和压缩指令等功能。
 - 未识别指令采用默认控制值，通常继续 PC+4；没有非法指令异常。
 - 尚无存储地址越界检查、对齐异常或完整特权状态管理。
-- 单周期数据通路依赖组合读存储器；接入同步 RAM 或有等待周期的总线需要调整时序控制。
+- 当前五级流水线依赖组合读存储器；接入同步 RAM 或有等待周期的总线需要调整时序控制。
 - 尚无独立的 RTL 导出入口、综合结果、时序报告或上板验证记录。
 
 ## 许可

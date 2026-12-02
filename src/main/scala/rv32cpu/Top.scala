@@ -5,7 +5,7 @@ import common.Consts._
 
 class Top(initFile: String = "", debug: Boolean = false) extends Module {
   val io = IO(new Bundle {
-    val exit = Output(Bool())  //表示 CPU 当前是否到达约定位置
+    val exit = Output(Bool())  //约定地址 0x44 的有效指令刚完成 WB
     val gp = Output(UInt(WORD_LEN.W))  // 输出通用寄存器 x3 的当前值，用于表示测试结果
   })
 
